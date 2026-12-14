@@ -284,7 +284,7 @@ def bond_import(bridge, path):
                 time.sleep(0.05)
     except OSError:
         pass  # already rebooting
-    addr = ":".join(f"{b:02x}" for b in blob[6:12])
+    addr = ":".join(f"{b:02X}" for b in blob[6:12])
     print(f"imported {blob[5]} bond(s) and address {addr}; the dongle is rebooting to apply them")
 
 
