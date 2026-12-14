@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture what the Pico 2 W HID keyboard sends, without letting it type into the desktop.
+"""Capture key events that the dongle sends, without letting it type into the desktop.
 
 Linux only, standard library only. Finds the device's input and hidraw nodes by product name,
 grabs the input nodes exclusively (EVIOCGRAB) so its keystrokes never reach the focused window,
@@ -9,7 +9,7 @@ with sudo).
 
 Examples:
   tools/usb_hid_capture.py --trigger /dev/ttyACM0 --seconds 40   # run the test sequence
-  tools/usb_hid_capture.py --led caps --seconds 2                 # send Caps Lock LED to the device
+  tools/usb_hid_capture.py --led caps --seconds 2                # send Caps Lock LED to the device
 """
 
 import argparse
@@ -21,7 +21,7 @@ import struct
 import sys
 import time
 
-DEVICE_NAME = "pico-fun Pico 2 W HID Keyboard"
+DEVICE_NAME = "MakeStuff Bluetooth Keyboard Dongle"
 EVIOCGRAB = 0x40044590
 EVENT = struct.Struct("llHHi")  # struct input_event on 64-bit Linux
 EV_SYN, EV_KEY, EV_LED = 0, 1, 0x11

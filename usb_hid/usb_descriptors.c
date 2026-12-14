@@ -13,7 +13,7 @@
 #define USB_VID 0x046D
 #define USB_PID 0xC31C
 // Bump whenever a descriptor changes, so Windows does not reuse its cached copy.
-#define USB_BCD_DEVICE 0x0101
+#define USB_BCD_DEVICE 0x0102
 
 enum {
     STRID_LANGID = 0,
@@ -111,8 +111,8 @@ const uint8_t *tud_descriptor_configuration_cb(uint8_t index) {
 }
 
 static const char *const string_desc[] = {
-    [STRID_MANUFACTURER] = "pico-fun",
-    [STRID_PRODUCT] = "Pico 2 W HID Keyboard",
+    [STRID_MANUFACTURER] = "MakeStuff",
+    [STRID_PRODUCT] = "Bluetooth Keyboard Dongle",
     [STRID_SERIAL] = NULL, // filled from the flash chip's unique ID
     [STRID_ITF_KEYBOARD] = "Keyboard",
     [STRID_ITF_CONSUMER] = "Consumer Control",

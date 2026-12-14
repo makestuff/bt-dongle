@@ -47,20 +47,19 @@ Removing the test harness means deleting `test_harness.c`/`.h` and its two calls
 ## Build
 
 You need pico-sdk 2.3.1 (with the TinyUSB submodule), the Arm GNU toolchain, and picotool. On this
-machine they live in `~/pico`, kept apart from the VS Code extension's `~/.pico-sdk` (which holds
-SDK 2.1.0):
+machine they live in `$HOME/pico`:
 
 | Path | Contents |
 | --- | --- |
-| `~/pico/pico-sdk-2.3.1` | pico-sdk 2.3.1 with BTstack v1.8.2, TinyUSB, cyw43-driver and lwIP submodules |
-| `~/pico/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi` | Arm GNU Toolchain 14.2.Rel1 |
-| `~/pico/openocd-0.12.0+dev` | Raspberry Pi's OpenOCD build (RP2040 and RP2350 support) |
-| `~/pico/picotool-2.3.1` | picotool 2.3.1 |
+| `$HOME/pico/pico-sdk-2.3.1` | pico-sdk 2.3.1 with BTstack v1.8.2, TinyUSB, cyw43-driver and lwIP submodules |
+| `$HOME/pico/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi` | Arm GNU Toolchain 14.2.Rel1 |
+| `$HOME/pico/openocd-0.12.0+dev` | Raspberry Pi's OpenOCD build (RP2040 and RP2350 support) |
+| `$HOME/pico/picotool-2.3.1` | picotool 2.3.1 |
 
 ```bash
-cd /var/chris/pico-fun
-export PICO_SDK_PATH=~/pico/pico-sdk-2.3.1
-export PICO_TOOLCHAIN_PATH=~/pico/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi
+cd $HOME/bt-dongle
+export PICO_SDK_PATH=$HOME/pico/pico-sdk-2.3.1
+export PICO_TOOLCHAIN_PATH=$HOME/pico/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi
 cmake -S . -B build -Dpicotool_DIR=$HOME/pico/picotool-2.3.1/picotool
 make -C build -j$(nproc) usb_hid_test
 ```
@@ -77,7 +76,7 @@ affect this project.
 Over SWD with the Debugprobe (note `target/rp2350.cfg`; `rp2040.cfg` cannot connect to a Pico 2 W):
 
 ```bash
-~/pico/openocd-0.12.0+dev/openocd -s ~/pico/openocd-0.12.0+dev/scripts \
+$HOME/pico/openocd-0.12.0+dev/openocd -s $HOME/pico/openocd-0.12.0+dev/scripts \
   -f interface/cmsis-dap.cfg -f target/rp2350.cfg -c "adapter speed 5000" \
   -c "program build/usb_hid_test/usb_hid_test.elf verify reset exit"
 ```
@@ -90,15 +89,15 @@ The UART console is UART0 on GP0/GP1 at 115200 baud: the Debugprobe's serial por
 
 | Field | Value |
 | --- | --- |
-| VID:PID | `046D:C31C`, a Logitech K120 keyboard; the dongle presents itself as a generic Logitech keyboard |
-| bcdDevice | `0x0101` (`0x0100` before the vendor interface was added); bump it whenever a descriptor changes, because Windows caches descriptors per VID/PID/bcdDevice |
-| Manufacturer | `pico-fun` |
-| Product | `Pico 2 W HID Keyboard` |
+| VID:PID | `046D:C31C` - A Logitech K120 keyboard; the dongle presents itself as a generic Logitech keyboard |
+| bcdDevice | `0x0102` - Bump it whenever a descriptor changes, because Windows caches descriptors per VID/PID/bcdDevice |
+| Manufacturer | `MakeStuff` |
+| Product | `Bluetooth Keyboard Dongle` |
 | Serial number | The flash chip's 64-bit unique ID in hex, such as `7C16518DD1FAB69B` |
 
 `046D:C31C` is Logitech's own VID with the K120 keyboard's PID, used deliberately so a host treats
 the dongle as an ordinary Logitech keyboard. It is a real vendor's identifier, not one to ship a
-different product under. (Earlier builds used the pid.codes test ID `1209:0001`.)
+different product under.
 
 ## Descriptors and interfaces
 

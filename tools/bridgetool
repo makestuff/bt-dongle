@@ -27,7 +27,7 @@ import sys
 import time
 
 VID, PID = 0x046D, 0xC31C  # Logitech K120, the identity the dongle presents (usb_descriptors.c)
-DEVICE_NAME = "pico-fun Pico 2 W HID Keyboard"
+DEVICE_NAME = "MakeStuff Bluetooth Keyboard Dongle"
 VENDOR_DESCRIPTOR_PREFIX = bytes([0x06, 0x00, 0xFF])  # Usage Page (Vendor 0xFF00)
 
 REPORT_LEN = 64

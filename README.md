@@ -1,4 +1,4 @@
-# pico-fun
+# MakeStuff Bluetooth Keyboard Dongle
 
 A Raspberry Pi Pico 2 W dongle that will present a Bluetooth LE keyboard (Corsair K65 PLUS WIRELESS)
 to a PC as a USB keyboard.
@@ -17,8 +17,8 @@ to a PC as a USB keyboard.
 Build (pico-sdk 2.3.1, board `pico2_w`):
 
 ```bash
-export PICO_SDK_PATH=~/pico/pico-sdk-2.3.1
-export PICO_TOOLCHAIN_PATH=~/pico/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi
+export PICO_SDK_PATH=$HOME/pico/pico-sdk-2.3.1
+export PICO_TOOLCHAIN_PATH=$HOME/pico/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi
 cmake -S . -B build -Dpicotool_DIR=$HOME/pico/picotool-2.3.1/picotool && make -C build -j$(nproc)
 ```
 
