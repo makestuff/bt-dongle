@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Configure the ble_usb_bridge dongle over USB: keyboard macros and BLE identity cloning.
+
+Macros (played by Right Ctrl + F1..F12):
+  bridgetool macro 1 'Hello world!\\n'   bind that text, ending with Enter, to Right Ctrl+F1
+  bridgetool macro 1 ''                 clear slot 1
+  bridgetool macro 1                    show slot 1
+  bridgetool macro                      show every slot
+
+Identity cloning (copy one dongle's BLE address and bonds onto another; see docs/cloning.md):
+  bridgetool bond export home.bond      read this dongle's identity into a file (mode 600)
+  bridgetool bond import home.bond      write it onto a fresh dongle, which then reboots
+
+Escapes in macro text: \\n Enter, \\t Tab, \\\\ backslash. Characters are mapped to key presses for
+the PC's keyboard layout (from `setxkbmap -query`, or --layout). The bridge stores key presses,
+so a macro must be set again if the PC's layout changes.
+
+Talks to the bridge's vendor HID interface through /dev/hidraw*.
+"""
+
+import argparse
+import fcntl
+import glob
+import os
+import subprocess
+import sys
+import time
+
+VID, PID = 0x046D, 0xC31C  # Logitech K120, the identity the dongle presents (usb_descriptors.c)
+DEVICE_NAME = "pico-fun Pico 2 W HID Keyboard"
+VENDOR_DESCRIPTOR_PREFIX = bytes([0x06, 0x00, 0xFF])  # Usage Page (Vendor 0xFF00)
+
+REPORT_LEN = 64
+HEADER_LEN = 8
+CHUNK_LEN = REPORT_LEN - HEADER_LEN
+PROTOCOL_VERSION = 2
+
+# SET command opcodes (byte 0), matching bridge/config_protocol.h.
+CMD_MACRO_WRITE, CMD_MACRO_COMMIT, CMD_MACRO_SELECT = 0x01, 0x02, 0x03
+CMD_BOND_EXPORT = 0x10
+CMD_BOND_IMPORT_BEGIN, CMD_BOND_IMPORT_WRITE, CMD_BOND_IMPORT_COMMIT = 0x20, 0x21, 0x22
+
+STREAM_MACRO, STREAM_BOND = 0, 1
+STATUS_OK, STATUS_SAVING, STATUS_BAD_COMMAND, STATUS_FLASH_FAILED, STATUS_REBOOTING = 0, 1, 2, 3, 4
+
+SHIFT = 0x80
+KEY_ENTER, KEY_TAB, KEY_SPACE = 0x28, 0x2B, 0x2C
+
+
+def _ioc_feature(nr):
+    # _IOC(_IOC_READ | _IOC_WRITE, 'H', nr, REPORT_LEN + 1) from linux/hidraw.h
+    return (3 << 30) | ((REPORT_LEN + 1) << 16) | (ord("H") << 8) | nr
+
+
+HIDIOCSFEATURE = _ioc_feature(0x06)
+HIDIOCGFEATURE = _ioc_feature(0x07)
+
+
+# ---- keyboard layouts (macros) ----
+
+def build_layout(digit_shifted, symbols):
+    keys = {"\n": KEY_ENTER, "\t": KEY_TAB, " ": KEY_SPACE}
+    for i, c in enumerate("abcdefghijklmnopqrstuvwxyz"):
+        keys[c] = 0x04 + i
+        keys[c.upper()] = (0x04 + i) | SHIFT
+    for i, (c, shifted) in enumerate(zip("1234567890", digit_shifted)):
+        keys[c] = 0x1E + i
+        keys[shifted] = (0x1E + i) | SHIFT
+    for plain, shifted, usage in symbols:
+        keys[plain] = usage
+        keys[shifted] = usage | SHIFT
+    return keys
+
+
+LAYOUTS = {
+    "us": build_layout("!@#$%^&*()", [
+        ("-", "_", 0x2D), ("=", "+", 0x2E), ("[", "{", 0x2F), ("]", "}", 0x30),
+        ("\\", "|", 0x31), (";", ":", 0x33), ("'", '"', 0x34), ("`", "~", 0x35),
+        (",", "<", 0x36), (".", ">", 0x37), ("/", "?", 0x38),
+    ]),
+    # UK ISO: # and ~ on the key left of Enter (0x32), \ and | left of Z (0x64).
+    "gb": build_layout('!"£$%^&*()', [
+        ("-", "_", 0x2D), ("=", "+", 0x2E), ("[", "{", 0x2F), ("]", "}", 0x30),
+        ("#", "~", 0x32), (";", ":", 0x33), ("'", "@", 0x34), ("`", "¬", 0x35),
+        (",", "<", 0x36), (".", ">", 0x37), ("/", "?", 0x38), ("\\", "|", 0x64),
+    ]),
+}
+
+
+def detect_layout():
+    try:
+        out = subprocess.run(["setxkbmap", "-query"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    for line in out.splitlines():
+        if line.startswith("layout:"):
+            layout = line.split(":", 1)[1].strip().split(",")[0]
+            if layout in LAYOUTS:
+                return layout
+            sys.exit(f"bridgetool: PC layout '{layout}' is not supported; use --layout gb or --layout us")
+    sys.exit("bridgetool: cannot detect the keyboard layout (setxkbmap); use --layout gb or --layout us")
+
+
+def unescape(text):
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "\\":
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if nxt not in ("n", "t", "\\"):
+                sys.exit(f"bridgetool: unknown escape '\\{nxt}' (use \\n, \\t or \\\\)")
+            out.append({"n": "\n", "t": "\t", "\\": "\\"}[nxt])
+            i += 2
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def escape(text):
+    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+
+
+def encode(text, layout):
+    keys = LAYOUTS[layout]
+    bad = sorted({c for c in text if c not in keys})
+    if bad:
+        sys.exit(f"bridgetool: cannot type {', '.join(repr(c) for c in bad)} with the {layout} layout")
+    return bytes(keys[c] for c in text)
+
+
+def decode(strokes, layout):
+    chars = {v: k for k, v in LAYOUTS[layout].items()}
+    return "".join(escape(chars[s]) if s in chars else f"<0x{s:02x}>" for s in strokes)
+
+
+# ---- device access ----
+
+def find_device():
+    for node in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(os.path.join(node, "device/uevent")) as f:
+                uevent = dict(line.split("=", 1) for line in f.read().splitlines() if "=" in line)
+            with open(os.path.join(node, "device/report_descriptor"), "rb") as f:
+                descriptor = f.read()
+        except OSError:
+            continue
+        if (uevent.get("HID_ID", "").upper() == f"0003:{VID:08X}:{PID:08X}"
+                and uevent.get("HID_NAME") == DEVICE_NAME
+                and descriptor.startswith(VENDOR_DESCRIPTOR_PREFIX)):
+            return "/dev/" + os.path.basename(node)
+    sys.exit("bridgetool: bridge not found (is it plugged in and running ble_usb_bridge?)")
+
+
+class Bridge:
+    def __init__(self, path):
+        try:
+            self.fd = os.open(path, os.O_RDWR)
+        except PermissionError:
+            sys.exit(f"bridgetool: no permission to open {path}")
+
+    def set(self, header, data=b""):
+        report = bytearray(REPORT_LEN + 1)  # byte 0: report ID (none)
+        report[1:1 + len(header)] = header
+        report[1 + HEADER_LEN:1 + HEADER_LEN + len(data)] = data
+        fcntl.ioctl(self.fd, HIDIOCSFEATURE, bytes(report))
+
+    def get(self):
+        buf = bytearray(REPORT_LEN + 1)
+        fcntl.ioctl(self.fd, HIDIOCGFEATURE, buf)
+        r = buf[1:]
+        if r[0] != PROTOCOL_VERSION:
+            sys.exit(f"bridgetool: bridge speaks protocol {r[0]}, this tool speaks {PROTOCOL_VERSION}")
+        return r
+
+    def check(self, what):
+        r = self.get()
+        if r[1] == STATUS_BAD_COMMAND:
+            sys.exit(f"bridgetool: bridge rejected {what}")
+        if r[1] == STATUS_FLASH_FAILED:
+            sys.exit("bridgetool: bridge reports a flash write failure; storage is unusable")
+        return r
+
+
+# ---- macros ----
+
+def macro_read(bridge, slot):
+    bridge.set([CMD_MACRO_SELECT, slot, 0])
+    r = bridge.check("read")
+    length = r[5]
+    strokes = bytearray(r[HEADER_LEN:HEADER_LEN + min(length, CHUNK_LEN)])
+    while len(strokes) < length:
+        bridge.set([CMD_MACRO_SELECT, slot, len(strokes)])
+        r = bridge.check("read")
+        strokes += r[HEADER_LEN:HEADER_LEN + min(length - len(strokes), CHUNK_LEN)]
+    return bytes(strokes)
+
+
+def macro_write(bridge, slot, strokes):
+    for offset in range(0, len(strokes), CHUNK_LEN):
+        chunk = strokes[offset:offset + CHUNK_LEN]
+        bridge.set([CMD_MACRO_WRITE, slot, offset, len(chunk)], chunk)
+        bridge.check("data")
+    bridge.set([CMD_MACRO_COMMIT, slot, len(strokes)])
+    bridge.check("the macro")
+    if macro_read(bridge, slot) != strokes:
+        sys.exit("bridgetool: read-back does not match what was written")
+    deadline = time.monotonic() + 3
+    while bridge.check("the macro")[1] == STATUS_SAVING:
+        if time.monotonic() > deadline:
+            sys.exit("bridgetool: bridge did not finish saving to flash")
+        time.sleep(0.02)
+
+
+def macro_show(bridge, slot, layout):
+    strokes = macro_read(bridge, slot)
+    text = f"'{decode(strokes, layout)}'" if strokes else "(empty)"
+    print(f"{slot + 1:2}  Right Ctrl+F{slot + 1:<2}  {text}")
+
+
+def macro_slots(bridge):
+    bridge.set([CMD_MACRO_SELECT, 0, 0])  # select the macro stream; a GET is otherwise whatever was last used
+    return bridge.check("read")[6]
+
+
+def cmd_macro(bridge, args):
+    if args.slot is not None and not 1 <= args.slot <= 12:
+        sys.exit("bridgetool: slot must be 1-12")
+    layout = args.layout or detect_layout()
+    if args.text is None:
+        if args.slot is None:
+            for slot in range(macro_slots(bridge)):
+                macro_show(bridge, slot, layout)
+        else:
+            macro_show(bridge, args.slot - 1, layout)
+        return
+    text = unescape(args.text)
+    if len(text) > 255:
+        sys.exit(f"bridgetool: text is {len(text)} characters; the limit is 255")
+    macro_write(bridge, args.slot - 1, encode(text, layout))
+    macro_show(bridge, args.slot - 1, layout)
+
+
+# ---- bonds ----
+
+def bond_export(bridge, path):
+    bridge.set([CMD_BOND_EXPORT, 0, 0, 0])
+    r = bridge.check("export")
+    total = r[6] | (r[7] << 8)
+    blob = bytearray()
+    while len(blob) < total:
+        bridge.set([CMD_BOND_EXPORT, 0, len(blob) & 0xFF, len(blob) >> 8])
+        r = bridge.check("export")
+        blob += r[HEADER_LEN:HEADER_LEN + min(total - len(blob), CHUNK_LEN)]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(blob)
+    os.chmod(path, 0o600)  # in case the file already existed
+    n = blob[5] if len(blob) > 5 else 0
+    addr = ":".join(f"{b:02x}" for b in blob[6:12])
+    print(f"exported {n} bond(s), address {addr}, to {path} ({len(blob)} bytes, mode 600)")
+
+
+def bond_import(bridge, path):
+    with open(path, "rb") as f:
+        blob = f.read()
+    if len(blob) < 12 or blob[:4] != b"PFB1":
+        sys.exit(f"bridgetool: {path} is not a bond file")
+    bridge.set([CMD_BOND_IMPORT_BEGIN, 0, 0, 0])
+    bridge.check("import")
+    for offset in range(0, len(blob), CHUNK_LEN):
+        chunk = blob[offset:offset + CHUNK_LEN]
+        bridge.set([CMD_BOND_IMPORT_WRITE, 0, offset & 0xFF, offset >> 8, len(chunk)], chunk)
+        bridge.check("import data")
+    bridge.set([CMD_BOND_IMPORT_COMMIT, 0, len(blob) & 0xFF, len(blob) >> 8])
+    # The device applies the import and reboots within a second, dropping USB. Either outcome
+    # (status REBOOTING, or the device vanishing) means it accepted the import.
+    try:
+        r = bridge.check("the import")
+        if r[1] != STATUS_REBOOTING:
+            deadline = time.monotonic() + 2
+            while bridge.check("the import")[1] != STATUS_REBOOTING:
+                if time.monotonic() > deadline:
+                    sys.exit("bridgetool: bridge did not confirm the import")
+                time.sleep(0.05)
+    except OSError:
+        pass  # already rebooting
+    addr = ":".join(f"{b:02x}" for b in blob[6:12])
+    print(f"imported {blob[5]} bond(s) and address {addr}; the dongle is rebooting to apply them")
+
+
+def cmd_bond(bridge, args):
+    if args.action == "export":
+        bond_export(bridge, args.file)
+    else:
+        bond_import(bridge, args.file)
+
+
+# ---- convert a BlueZ bond to a .bond file ----
+
+BLOB_MAGIC = b"PFB1"
+BLOB_VERSION = 1
+
+
+def parse_addr(text):
+    raw = bytes.fromhex(text.replace(":", ""))
+    if len(raw) != 6:
+        sys.exit(f"bridgetool: '{text}' is not a 6-byte address")
+    return raw
+
+
+def build_blob(local_addr, entries):
+    blob = bytearray(BLOB_MAGIC)
+    blob += bytes([BLOB_VERSION, len(entries)])
+    blob += local_addr
+    for e in entries:
+        blob += bytes([e["addr_type"]])
+        blob += e["addr"]
+        blob += e["irk"]
+        blob += e["ltk"]
+        blob += e["rand"]
+        blob += e["ediv"]
+        blob += bytes([e["key_size"], e["authenticated"], e["authorized"], e["secure_connection"]])
+    return bytes(blob)
+
+
+def read_bluez_infos(host):
+    # Each device's bond is /var/lib/bluetooth/<adapter>/<device>/info. Read them all (reading the
+    # directory needs root), tagging each with its path so the adapter and device addresses, which
+    # are not inside the file, can be recovered.
+    script = r'for f in /var/lib/bluetooth/*/*/info; do [ -e "$f" ] && echo "@@@$f" && cat "$f"; done'
+    if host:
+        cmd = ["ssh", host, "sudo sh -c " + repr(script)]
+    else:
+        cmd = ["sudo", "sh", "-c", script]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        sys.exit(f"bridgetool: cannot read BlueZ bonds ({err})")
+    if out.returncode != 0:
+        sys.exit(f"bridgetool: cannot read BlueZ bonds: {out.stderr.strip() or 'command failed'}")
+
+    infos = []
+    path, body = None, []
+    for line in out.stdout.splitlines():
+        if line.startswith("@@@"):
+            if path:
+                infos.append((path, "\n".join(body)))
+            path, body = line[3:], []
+        elif path:
+            body.append(line)
+    if path:
+        infos.append((path, "\n".join(body)))
+    return infos
+
+
+def bluez_section(text):
+    import configparser
+    cp = configparser.ConfigParser()
+    cp.optionxform = str  # keep key case
+    try:
+        cp.read_string(text)
+    except configparser.Error as err:
+        sys.exit(f"bridgetool: cannot parse a BlueZ info file ({err})")
+    return cp
+
+
+def bluez_entry(text, device_addr):
+    cp = bluez_section(text)
+    if not cp.has_section("LongTermKey"):
+        sys.exit("bridgetool: the bond has no [LongTermKey]; it is not an LE central bond")
+    ltk = cp["LongTermKey"]
+
+    def key(section, option):
+        return bytes.fromhex(cp[section][option].strip())[::-1]  # BlueZ stores keys little-endian
+
+    rand = int(ltk["Rand"], 0)
+    ediv = int(ltk["EDiv"], 0)
+    addr_type = 1 if cp.get("General", "AddressType", fallback="public") == "static" else 0
+    sc = 0
+    if cp.has_section("PeripheralLongTermKey"):
+        sc = int(cp["PeripheralLongTermKey"]["Key"].strip() == ltk["Key"].strip())
+    irk = key("IdentityResolvingKey", "Key") if cp.has_section("IdentityResolvingKey") else bytes(16)
+    return {
+        "addr_type": addr_type,
+        "addr": parse_addr(device_addr),
+        "irk": irk,
+        "ltk": key("LongTermKey", "Key"),
+        "rand": rand.to_bytes(8, "big"),   # BTstack stores Rand big-endian
+        "ediv": ediv.to_bytes(2, "little"),
+        "key_size": int(ltk.get("EncSize", "16")),
+        "authenticated": int(ltk.get("Authenticated", "0")),
+        "authorized": 0,
+        "secure_connection": sc,
+    }
+
+
+def cmd_from_bluez(args):
+    if not args.name and not args.peer:
+        sys.exit("bridgetool: give --name or --peer to choose the device")
+    infos = read_bluez_infos(args.host)
+
+    matches = []
+    for path, text in infos:
+        parts = path.strip("/").split("/")  # var lib bluetooth <adapter> <device> info
+        if len(parts) < 3:
+            continue
+        adapter, device = parts[-3], parts[-2]
+        cp = bluez_section(text)
+        name = cp.get("General", "Name", fallback="")
+        if args.name and name != args.name:
+            continue
+        if args.peer and device.upper() != args.peer.upper():
+            continue
+        matches.append((adapter, device, name, text))
+
+    if not matches:
+        want = f"name '{args.name}'" if args.name else f"address {args.peer}"
+        where = f" on {args.host}" if args.host else ""
+        known = []
+        for path, text in infos:
+            parts = path.strip("/").split("/")
+            if len(parts) >= 3:
+                known.append(f"  {parts[-2]}  '{bluez_section(text).get('General', 'Name', fallback='?')}'")
+        listing = "\nknown devices:\n" + "\n".join(known) if known else ""
+        sys.exit(f"bridgetool: no BlueZ device with {want}{where}{listing}")
+    if len(matches) > 1:
+        lines = "\n".join(f"  {d} on adapter {a}  '{n}'" for a, d, n, _ in matches)
+        sys.exit(f"bridgetool: {len(matches)} devices match; use --peer to pick one:\n{lines}")
+
+    adapter, device, name, text = matches[0]
+    local_addr = parse_addr(args.adapter) if args.adapter else parse_addr(adapter)
+    blob = build_blob(local_addr, [bluez_entry(text, device)])
+    fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(blob)
+    os.chmod(args.file, 0o600)
+    print(f"converted '{name}' ({device}) bonded to {':'.join(f'{b:02X}' for b in local_addr)} "
+          f"→ {args.file} ({len(blob)} bytes, mode 600)")
+    print("import it with: bridgetool bond import " + args.file)
+
+
+# ---- CLI ----
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Escapes in macro text: \\n Enter, \\t Tab, \\\\ backslash. Use single quotes in the shell.")
+    parser.add_argument("--device", help="hidraw device (default: find the bridge)")
+    parser.add_argument("--layout", choices=sorted(LAYOUTS), help="PC keyboard layout for macros (default: detect)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    m = sub.add_parser("macro", help="set or show keyboard macros")
+    m.add_argument("slot", nargs="?", type=int, help="macro number, 1-12 (Right Ctrl+F1..F12)")
+    m.add_argument("text", nargs="?", help="text to bind; '' clears the slot; omit to show it")
+
+    b = sub.add_parser("bond", help="export, import or build a BLE identity (address + bonds)")
+    b.add_argument("action", choices=["export", "import", "from-bluez"])
+    b.add_argument("file", help="bond file to write (export, from-bluez) or read (import)")
+    b.add_argument("--host", help="from-bluez: ssh host holding the BlueZ bonds, e.g. living-room")
+    b.add_argument("--name", help="from-bluez: BlueZ device name to convert, e.g. 'K65 PLUS BLE1'")
+    b.add_argument("--peer", help="from-bluez: the keyboard's address, if the name is ambiguous")
+    b.add_argument("--adapter", help="from-bluez: address to clone (default: the BlueZ adapter's)")
+
+    args = parser.parse_args()
+    if args.command == "bond" and args.action == "from-bluez":
+        cmd_from_bluez(args)  # reads BlueZ, not the dongle
+        return
+    bridge = Bridge(args.device or find_device())
+    if args.command == "macro":
+        cmd_macro(bridge, args)
+    else:
+        cmd_bond(bridge, args)
+
+
+if __name__ == "__main__":
+    main()
