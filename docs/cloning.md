@@ -9,8 +9,8 @@ being two.
 `tools/bridgetool`:
 
 ```bash
-bridgetool bond export home.bond   # read this dongle's identity into a file (mode 600)
-bridgetool bond import home.bond   # write it onto a fresh dongle, which then reboots
+tools/bridgetool bond export home.bond   # read this dongle's identity into a file (mode 600)
+tools/bridgetool bond import home.bond   # write it onto a fresh dongle, which then reboots
 ```
 
 ## A clone needs the address and the keys
@@ -55,8 +55,8 @@ BlueZ's bond files (over SSH with `--host`, or locally), finds the device by its
 writes the file; it does not touch the dongle.
 
 ```bash
-bridgetool bond from-bluez --host living-room --name 'K65 PLUS BLE1' k65.bond
-bridgetool bond import k65.bond        # on a fresh Pico, which then reboots
+tools/bridgetool bond from-bluez --host living-room --name 'K65 PLUS BLE1' k65.bond
+tools/bridgetool bond import k65.bond        # on a fresh Pico, which then reboots
 ```
 
 - **`--name`** is the device's BlueZ name (`Name=` in its info file, shown by `bluetoothctl`). Use
